@@ -741,6 +741,28 @@ console.log("\n── v10.3: suggestions use what the gym actually has ──");
   check("…classed as a machine", A.getEquipmentType("Machine Lateral Raise") === "machine");
 }
 
+console.log("\n── v10.6: steps from the stack's real numbers, notes he can read ──");
+{
+  const ts = new Date("2026-11-25T20:00:00").getTime();
+  const mk = (day, name, w, reps, rpe = 7) => ({ k: { day, ts, date: "2026-11-25", abandoned: [],
+    exercises: { [name]: reps.map(r => ({ weight: String(w), reps: String(r), completed: true, rpe })) } } });
+  // Panatta multi-flight: 12 → 19/20. A grid of 7s from zero never lands on 19.
+  const lat = A.UPPERLOWER["Upper A"].exercises.find(e => e.name === "Machine Lateral Raise");
+  A.setExStep("Machine Lateral Raise", 7);
+  const up = A.calcNextWeight(lat, mk("Upper A", "Machine Lateral Raise", 12, [15,15,15,15], 7));
+  check(`step 7 from 12 goes to 19, not 14 or 21 (got ${up.weight})`, up.weight === 19);
+  A.setExStep("Machine Lateral Raise", null);
+  // "I saw 33% of target for an exercise I thought I did well" — 10,10,10 on
+  // 10-15 is every set in range; the note must not read like a failing grade.
+  const oh = A.UPPERLOWER["Upper B"].exercises.find(e => e.name === "Overhead DB Extension");
+  const r = A.calcNextWeight(oh, mk("Upper B", "Overhead DB Extension", 10, [10,10,10], 9));
+  check(`notes show reps against the range (${r.note})`, /10·10·10 on 10–15/.test(r.note) && !/% of target/.test(r.note));
+  // One prior session isn't a stall, and a carry-over at the same weight isn't "light".
+  const cr = A.UPPERLOWER["Lower B"].exercises.find(e => e.name === "Calf Raise");
+  const c = A.calcNextWeight(cr, mk("Lower A", "Calf Raise", 30, [14,14,14,14], 8));
+  check(`same-weight carry-over doesn't claim it starts light (${c.note})`, c.weight === 30 && !/stalled|lighter/.test(c.note));
+}
+
 console.log("\n── v10: machine numbers don't cross gyms ──");
 {
   const lp = A.UPPERLOWER["Lower B"].exercises.find(e => e.name === "Leg Press");

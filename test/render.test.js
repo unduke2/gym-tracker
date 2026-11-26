@@ -350,5 +350,18 @@ console.log("\n── v10.3: goes up by ──");
   hasnt("a barbell doesn't (plates are fixed)", at("Bench Press"), "Goes up by");
 }
 
+console.log("\n── v10.6: the card follows the weight you logged ──");
+{
+  // "if I register a different weight from recommended, the set shows the old suggestion"
+  const plan = M.UPPERLOWER["Upper A"];
+  const data = Object.fromEntries(plan.exercises.map(e => [e.name, Array.from({ length: e.sets }, () => ({ weight:"", reps:"", rpe:null, done:false }))]));
+  data["Pec Deck"][0] = { weight:"25", reps:"12", rpe:8, done:true };
+  const out = T("SessionLogger [lowered weight]", h(M.SessionLogger, { dayName:"Upper A", plan, workoutLogs: {},
+    onFinish:noop, onCancel:noop, onDiscard:noop, onSaveSession:noop,
+    savedSession: { data, activeEx: "Pec Deck", activeIdx: 1, exerciseHolds: {} } })).replace(/<!-- -->/g, "");
+  has("after a set, the card says it's your last set", out, "Your last set");
+  has("…and keeps the suggestion as a footnote", out, "suggested 30kg");
+}
+
 console.log(`\n${"─".repeat(52)}\n  ${fails ? fails + " FAILED" : "all render checks passed"}\n`);
 process.exit(fails ? 1 : 0);

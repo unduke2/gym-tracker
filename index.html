@@ -1129,6 +1129,10 @@ button { cursor: pointer; }
 .wblock .step-chip { min-width: 40px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line-2); background: var(--card-2); color: var(--ink-2); font-family: var(--font-mono); font-size: 13px; font-weight: 700; cursor: pointer; }
 .wblock .step-chip.on { border-color: var(--accent-full); color: var(--accent-full); }
 .wblock .step-chip.reset { font-weight: 500; color: var(--ink-3); }
+.wblock .step-chip:disabled { opacity: 0.4; }
+.wblock .step-chips { align-items: center; }
+.wblock .step-input { width: 72px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line-2); background: var(--card-2); color: var(--ink); font-family: var(--font-mono); font-size: 15px; font-weight: 700; }
+.wblock .step-kg { font-family: var(--font-mono); font-size: 12px; color: var(--ink-3); }
 
 /* Plate diagram */
 .barbell {
@@ -3673,7 +3677,6 @@ function getEquipmentType(exName) {
 // guesses per equipment class; a pin stack might step 8, and a suggestion of a
 // weight the stack doesn't have is one he has to round himself every set. Set
 // in the session ("Goes up by"), kept per exercise in phul_steps.
-const STEP_CHOICES = [1, 2, 2.5, 4, 5, 7.5, 8, 10];
 let EX_STEPS = lsGet("phul_steps") || {};
 function exStep(name) { const v = EX_STEPS[name]; return v > 0 ? v : null; }
 function setExStep(name, step) {
@@ -3695,8 +3698,11 @@ function getBaseIncrement(t, step) {
 function snapDB(weight) {
   return Math.round(weight / 2.5) * 2.5;
 }
-function snap(weight, equipType, step) {
-  if (step > 0) return parseFloat((Math.round(weight / step) * step).toFixed(2));
+// With a per-exercise step, snap counts from a weight the stack really has
+// (`anchor`, his last logged one): a Panatta stack runs 12 → 19 → 26, which a
+// grid of multiples of 7 (14, 21, 28) never lands on.
+function snap(weight, equipType, step, anchor = 0) {
+  if (step > 0) return parseFloat((anchor + Math.round((weight - anchor) / step) * step).toFixed(2));
   if (equipType === "dumbbell_heavy" || equipType === "dumbbell_light") return snapDB(weight);
   const inc = getBaseIncrement(equipType);
   if (!inc) return weight; // bodyweight — nothing to snap to
@@ -3755,6 +3761,7 @@ function calcNextWeight(exercise, logs) {
   if (exercise.bodyweight && exercise.unit === "s") return calcNextHold(exercise, logs);
   const eq = getEquipmentType(exercise.name);
   const step = exStep(exercise.name);
+  let anchor = 0; // set to the last logged weight once it's known — see snap()
   const baseInc = getBaseIncrement(eq, step);
   // Lowest sane suggestion: one increment. NOT the bar weight — barbell loads
   // here are PLATE weight with the bar excluded, so clamping at barWeight would
@@ -3796,7 +3803,7 @@ function calcNextWeight(exercise, logs) {
       if (!sets?.length) continue;
       const filled = sets.filter(s => num(s.weight) > 0);
       if (!filled.length) continue;
-      const w = snap(num(filled[0].weight), eq, step);
+      const w = snap(num(filled[0].weight), eq, step, anchor);
       return {
         weight: w, status: "hold-partial", increment: baseInc, eq,
         note: `You only got partway through this last time. Finish the sets this round.`
@@ -3825,6 +3832,7 @@ function calcNextWeight(exercise, logs) {
   for (const [w, c] of weightCounts) {
     if (c > bestCount || (c === bestCount && w > lastWeight)) { lastWeight = w; bestCount = c; }
   }
+  if (lastWeight > 0) anchor = lastWeight;
   if (!(lastWeight > 0)) { // non-numeric / ≤0 weight — don't propagate NaN into a suggestion
     return { weight: exercise.startWeight, status: "start", increment: baseInc, eq, note: `Start: ${exercise.startWeight}kg` };
   }
@@ -3832,7 +3840,7 @@ function calcNextWeight(exercise, logs) {
   const reps      = judgeSets.map(s => num(s.reps)).filter(Number.isFinite);
   const setCount  = reps.length;
   if (!setCount) {
-    const w = snap(lastWeight, eq, step);
+    const w = snap(lastWeight, eq, step, anchor);
     return { weight: w, status: "same", increment: baseInc, eq, note: `Log clean sets at this weight.` };
   }
 
@@ -3842,6 +3850,10 @@ function calcNextWeight(exercise, logs) {
   const minTotalReps     = minR * setCount;    // floor: all sets at bottom
   const span             = Math.max(1, targetReps - minTotalReps);
   const perf             = (totalReps - minTotalReps) / span; // 1.0 = all top, 0 = all bottom, <0 = fails
+  // How the notes describe perf. "33% of target" read as a failing grade on a
+  // session that was fine (9,9,10 on 8-12 is a third of the way UP the range),
+  // so the notes show the reps against the range instead.
+  const repsTxt          = `${reps.join("·")} on ${minR}–${maxR}`;
   const worstReps        = Math.min(...reps);
   const worstDeficit     = Math.max(0, minR - worstReps);
   const failedSets       = reps.filter(r => r < minR).length;
@@ -3922,35 +3934,40 @@ function calcNextWeight(exercise, logs) {
   // can round back to the same number, so force at least one increment down and
   // clamp to a sane floor (empty bar / one increment) — never 0kg.
   const dropTo = (p) =>
-    Math.max(minWeight, Math.min(snap(lastWeight * p, eq, step), snap(lastWeight - baseInc, eq, step)));
+    Math.max(minWeight, Math.min(snap(lastWeight * p, eq, step, anchor), snap(lastWeight - baseInc, eq, step, anchor)));
 
   // ─── DECISION TREE (priority order, first match wins) ──────────────────
+  // A step that's already a big share of the load is never doubled: the
+  // Panatta lateral stack goes 12 → 19 (+58%); a double jump would be +117%.
+  // True load, so a barbell's plates are counted with the bar.
+  const bigStep = baseInc > (lastWeight + (exercise.barbell ? (exercise.barWeight || 0) : 0)) * 0.15;
+
   const decide = () => {
 
   // 1. CRUSH — EVERY set beat the top of the range. Measured on the weakest set
   //    so one big finisher set can't manufacture a double jump on its own.
   if (allTop && minOverTop >= 1) {
-    const inc  = grinding ? baseInc : baseInc * 2;   // near-max effort → temper the jump
-    const next = snap(lastWeight + inc, eq, step);
+    const inc  = (grinding || bigStep) ? baseInc : baseInc * 2;   // near-max effort → temper the jump
+    const next = snap(lastWeight + inc, eq, step, anchor);
     return {
       weight: next, status: "crush", increment: inc, eq,
       note: grinding
         ? `↑ +${inc}kg — every set beat ${maxR} reps, but at RPE ~${rpeShow}. Solid bump.`
-        : `↑↑ +${inc}kg — every set beat ${maxR} reps. Big jump.`
+        : bigStep ? `↑ +${inc}kg — every set beat ${maxR} reps. One step — it's a big one.` : `↑↑ +${inc}kg — every set beat ${maxR} reps. Big jump.`
     };
   }
 
   // 2. PROGRESS — all sets hit top
   if (allTop) {
     // Hit every top rep AND it felt easy → there's clear headroom, jump harder.
-    if (rpeEasy && !burnoutPattern) {
-      const next = snap(lastWeight + baseInc * 2, eq, step);
+    if (rpeEasy && !burnoutPattern && !bigStep) {
+      const next = snap(lastWeight + baseInc * 2, eq, step, anchor);
       return {
         weight: next, status: "crush", increment: baseInc * 2, eq,
         note: `↑↑ +${baseInc*2}kg — all sets at ${maxR} reps, RPE ~${rpeShow} (easy). Jump.`
       };
     }
-    const next = snap(lastWeight + baseInc, eq, step);
+    const next = snap(lastWeight + baseInc, eq, step, anchor);
     return {
       weight: next, status: "increase", increment: baseInc, eq,
       note: grinding
@@ -3970,7 +3987,7 @@ function calcNextWeight(exercise, logs) {
   //     to a 9 as a matter of course, and 8,8,9 averaging out to a "no" sent
   //     clean squat sessions into the stall counter instead.
   if (failedSets === 0 && (exercise.tier || 3) <= 2 && avgRpe !== null && avgRpe <= 8.5 && perf >= 0.5) {
-    const next = snap(lastWeight + baseInc, eq, step);
+    const next = snap(lastWeight + baseInc, eq, step, anchor);
     if (next > lastWeight) {
       return {
         weight: next, status: "increase", increment: baseInc, eq,
@@ -3988,7 +4005,7 @@ function calcNextWeight(exercise, logs) {
   if (fatigueSuspect && failedSets >= 1 && stallCount < 2) {
     return {
       weight: lastWeight, status: "fatigue-hold", increment: baseInc, eq,
-      note: `Rough round, but this comes late in the session. Same weight, fresher legs.`
+      note: `Rough round, but this comes late in the session. Same weight next time — tiredness, not the load.`
     };
   }
 
@@ -4012,7 +4029,7 @@ function calcNextWeight(exercise, logs) {
 
   // 5. STEP DOWN — 1 fail, deficit ≥2 reps (weight was too heavy on one set)
   if (failedSets === 1 && worstDeficit >= 2) {
-    const drop = Math.max(minWeight, snap(lastWeight - baseInc, eq, step));
+    const drop = Math.max(minWeight, snap(lastWeight - baseInc, eq, step, anchor));
     return {
       weight: drop, status: "step-down", increment: baseInc, eq,
       note: `↓ -${baseInc}kg — one set hit ${worstReps}. One step back.`
@@ -4042,11 +4059,11 @@ function calcNextWeight(exercise, logs) {
     // Close to top AND it felt easy → don't sit here, add load now.
     if (rpeEasy) {
       const inc  = eq === "dumbbell_light" ? dbIncrement(lastWeight, step) : baseInc;
-      const next = snap(lastWeight + inc, eq, step);
+      const next = snap(lastWeight + inc, eq, step, anchor);
       if (next > lastWeight) {
         return {
           weight: next, status: "increase", increment: inc, eq,
-          note: `↑ +${inc}kg — ${Math.round(perf*100)}% of target at RPE ~${rpeShow} (easy). Room to climb.`
+          note: `↑ +${inc}kg — ${repsTxt} at RPE ~${rpeShow} (easy). Room to climb.`
         };
       }
     }
@@ -4054,30 +4071,30 @@ function calcNextWeight(exercise, logs) {
     if (grinding) {
       return {
         weight: lastWeight, status: "same", increment: baseInc, eq,
-        note: `${Math.round(perf*100)}% of target at RPE ~${rpeShow}. Own this weight before adding.`
+        note: `${repsTxt} at RPE ~${rpeShow}. Own this weight before adding.`
       };
     }
     // Micro-progression for light dumbbells (rep-only default).
     if (eq === "dumbbell_light") {
       const microInc = dbIncrement(lastWeight, step);
-      const next = snap(lastWeight + microInc, eq, step);
+      const next = snap(lastWeight + microInc, eq, step, anchor);
       if (next > lastWeight) {
         return {
           weight: next, status: "micro-up", increment: microInc, eq,
-          note: `↑ +${microInc}kg — strong session (${Math.round(perf*100)}% of target).`
+          note: `↑ +${microInc}kg — strong session (${repsTxt}).`
         };
       }
     }
     return {
       weight: lastWeight, status: "same", increment: baseInc, eq,
-      note: `${Math.round(perf*100)}% of target. Push for top.`
+      note: `${repsTxt} — nearly there. Get every set to ${maxR}.`
     };
   }
 
   // 9. HOLD — catchall for "not all top, but no failures"
   return {
     weight: lastWeight, status: "same", increment: baseInc, eq,
-    note: `${Math.round(perf*100)}% of target.`
+    note: `${repsTxt} — add reps until every set hits ${maxR}, then the weight goes up.`
   };
   };
 
@@ -4089,7 +4106,7 @@ function calcNextWeight(exercise, logs) {
   // session turns into another month off — so scale the suggestion to the gap
   // and say plainly that it's deliberate.
   if (stale) {
-    const scaled = Math.max(minWeight, snap(result.weight * stalenessFactor(daysSince), eq, step));
+    const scaled = Math.max(minWeight, snap(result.weight * stalenessFactor(daysSince), eq, step, anchor));
     if (scaled < result.weight) {
       const wks = Math.round(daysSince / 7);
       return {
@@ -4182,7 +4199,8 @@ function computeRestartWeight(exercise, logs) {
   let base = last, trendAdj = 1, why = "";
   if (climbing)        { trendAdj = 1.00; why = "was climbing"; }
   else if (declining)  { base = peak; trendAdj = 0.90; why = `was drifting down (peak ${peak}kg)`; }
-  else                 { trendAdj = 0.90; why = "had stalled"; }
+  else if (recent.length >= 2) { trendAdj = 0.90; why = "had stalled"; }
+  else                 { trendAdj = 1.00; why = "one session so far"; }
 
   // Rep-range translation. A weight you hit for 4 reps is not a weight you hit
   // for 7 — carrying it across a range change unchanged guarantees a failed
@@ -4200,9 +4218,8 @@ function computeRestartWeight(exercise, logs) {
   const from = hits[0].name; // the lift actually drawn on, not just the first alias
   return {
     weight: w, status: "restart", increment: getBaseIncrement(eq, step), eq,
-    note: from === exercise.name
-      ? `From your own numbers — ${why}, ${when}. Starts light by design.`
-      : `Carried over from ${from} — ${why}, ${when}. Starts light by design.`
+    note: `First time here — ${from === exercise.name ? "from your other day" : `from ${from}`}: ${last}kg ${when}` +
+      (w < last ? `. ${why === "one session so far" ? "A step" : why[0].toUpperCase() + why.slice(1) + ", so a step"} lighter on purpose.` : ".")
   };
 }
 
@@ -4676,8 +4693,8 @@ const UPPERLOWER = {
       { name: "Bench Press",       day: "Upper A", tier: 1, sets: 4, repRange: "5-8",   startWeight: 30, barbell: true, barWeight: BAR.olympic, seedFrom: ["Bench Press"], hardMode: { finish: "amrap" }, note: "Stop with 1–2 clean reps left." },
       { name: "Lat Pulldown",      day: "Upper A", tier: 1, sets: 4, repRange: "8-12",  startWeight: 35, seedFrom: ["Lat Pulldown"], hardMode: { finish: "amrap" }, note: "Full stretch at the top, elbows to ribs." },
       { name: "One Arm DB Row",    day: "Upper A", tier: 2, sets: 3, repRange: "8-12",  startWeight: 12.5, seedFrom: ["One Arm DB Row"], hardMode: { finish: "amrap" }, note: "Knee and hand on the bench. Elbow to the hip." },
-      { name: "Pec Deck",          day: "Upper A", tier: 3, sets: 4, repRange: "10-15", startWeight: 30, hardMode: { finish: "myo" }, note: "Seat so the handles line up with mid-chest. Let the arms open wide — the stretch is the point — then squeeze together. No machine? Cable fly, or dumbbell flyes on a flat bench." },
-      { name: "Machine Lateral Raise", day: "Upper A", tier: 3, sets: 4, repRange: "12-15", startWeight: 10, hardMode: { finish: "myo" }, note: "Arm pads, fixed path — no swinging. Pick a weight you can do 12–15 with ~2 left; the app takes it from there. No machine? Dumbbells, lead with the elbows." },
+      { name: "Pec Deck",          day: "Upper A", tier: 3, sets: 4, repRange: "10-15", startWeight: 30, hardMode: { finish: "myo" }, note: "The \"pectoral\" machine: forearms on the pads, elbows bent 90°, squeeze the pads together in front of your chest. Seat so the elbows sit just under shoulder height. Let them open wide — the stretch is the point. No machine? Cable fly." },
+      { name: "Machine Lateral Raise", day: "Upper A", tier: 3, sets: 4, repRange: "12-15", startWeight: 10, hardMode: { finish: "myo" }, note: "Multi-flight: stand so your shoulders line up with the two round pulley hubs — they are the pivots. Start with the arms hanging by your sides, raise out to about shoulder height, elbows soft, lead with the elbows. Slightly forward of straight sideways is fine. No machine? Dumbbells." },
       { name: "EZ Bar Curl",       day: "Upper A", tier: 3, sets: 3, repRange: "8-12",  startWeight: 12.5, barbell: true, barWeight: BAR.ez, supersetWith: "Skull Crushers", seedFrom: ["EZ Bar Curl"], hardMode: { finish: "myo" }, note: "Slow on the way down." },
       { name: "Skull Crushers",    day: "Upper A", tier: 3, sets: 3, repRange: "8-12",  startWeight: 12.5, barbell: true, barWeight: BAR.ez, supersetWith: "EZ Bar Curl", seedFrom: ["Skull Crushers"], hardMode: { finish: "myo" }, note: "Elbows tucked; lower the bar behind your head, not to your forehead — more stretch." },
     ]
@@ -4702,8 +4719,8 @@ const UPPERLOWER = {
       { name: "Incline Barbell Press", day: "Upper B", tier: 1, sets: 4, repRange: "8-12", startWeight: 17.5, barbell: true, barWeight: BAR.olympic, seedFrom: ["Incline Barbell Press"], hardMode: { finish: "amrap" }, note: "Slow on the way down. Stretch at the bottom." },
       { name: "Seated Cable Row",  day: "Upper B", tier: 1, sets: 4, repRange: "8-12",  startWeight: 30, seedFrom: ["Seated Cable Row"], hardMode: { finish: "amrap" }, note: "Let the shoulders reach forward, then elbows tight and squeeze the shoulder blades together." },
       { name: "Machine Shoulder Press", day: "Upper B", tier: 2, sets: 3, repRange: "8-12", startWeight: 20, hardMode: { finish: "amrap" }, note: "Back flat on the pad. No machine? Seated dumbbell press." },
-      { name: "Machine Lateral Raise", day: "Upper B", tier: 3, sets: 4, repRange: "12-15", startWeight: 10, hardMode: { finish: "myo" }, note: "Arm pads, fixed path — no swinging. Pick a weight you can do 12–15 with ~2 left; the app takes it from there. No machine? Dumbbells, lead with the elbows." },
-      { name: "Reverse Pec Deck",  day: "Upper B", tier: 3, sets: 3, repRange: "12-20", startWeight: 20, hardMode: { finish: "myo" }, note: "Face the pad, arms out wide, push the handles back with the backs of your hands. Rear delts only get rows otherwise. No machine? Bent-over dumbbell rear delt fly." },
+      { name: "Machine Lateral Raise", day: "Upper B", tier: 3, sets: 4, repRange: "12-15", startWeight: 10, hardMode: { finish: "myo" }, note: "Multi-flight: stand so your shoulders line up with the two round pulley hubs — they are the pivots. Start with the arms hanging by your sides, raise out to about shoulder height, elbows soft, lead with the elbows. Slightly forward of straight sideways is fine. No machine? Dumbbells." },
+      { name: "Reverse Pec Deck",  day: "Upper B", tier: 3, sets: 3, repRange: "12-20", startWeight: 20, hardMode: { finish: "myo" }, note: "The reverse-only machine: chest on the pad, arms straight out in front, sweep the handles back and out with the backs of your hands. Stop when the arms are in line with your body. No machine? Bent-over dumbbell rear delt fly." },
       { name: "Incline DB Curl",   day: "Upper B", tier: 3, sets: 3, repRange: "10-15", startWeight: 7.5, supersetWith: "Overhead DB Extension", seedFrom: ["Incline DB Curl"], hardMode: { finish: "myo" }, note: "Elbows behind the body. Per dumbbell." },
       { name: "Overhead DB Extension", day: "Upper B", tier: 3, sets: 3, repRange: "10-15", startWeight: 12.5, supersetWith: "Incline DB Curl", seedFrom: ["Overhead DB Extension"], hardMode: { finish: "myo" }, note: "One dumbbell, both hands, elbows in." },
     ]
@@ -6317,7 +6334,13 @@ function SessionLogger({ dayName, plan: planProp, workoutLogs, onFinish, onCance
   // Bumped when "Goes up by" changes, so every suggestion re-snaps at once.
   const [stepsVer, setStepsVer] = useState(0);
   const [stepOpen, setStepOpen] = useState(null); // exercise name whose picker is open
+  const [stepDraft, setStepDraft] = useState("");
   const sug       = curEx ? calcNextWeight(curEx, workoutLogs) : null;
+  // Once a set of this exercise is logged, the card shows that weight, not the
+  // suggestion — he'd lowered the weight and the card kept showing the old one.
+  const lastLogged = curEx ? [...(data[curEx.name] || [])].reverse().find(s => s.done && num(s.weight) > 0) : null;
+  const loggedW   = lastLogged ? num(lastLogged.weight) : null;
+  const shownW    = loggedW ?? sug?.weight;
   // Every exercise's suggestion, for the "Coming up" list on the rest screen.
   // Memoised: the rest timer re-renders every second.
   const sugAll = useMemo(() => Object.fromEntries(plan.exercises.map(e => [e.name, calcNextWeight(e, workoutLogs)])),
@@ -6953,25 +6976,28 @@ function SessionLogger({ dayName, plan: planProp, workoutLogs, onFinish, onCance
             </div>
 
             <div className="wblock">
-              <div className="eyebrow">{curEx.bodyweight ? "Target" : "Suggested"}</div>
+              <div className="eyebrow">{curEx.bodyweight ? "Target" : loggedW != null ? "Your last set" : "Suggested"}</div>
               <div className={`weight tnum ${curEx.barbell ? "plates-only" : ""}`}>
-                {curEx.bodyweight ? sug?.hold : sug?.weight}
+                {curEx.bodyweight ? sug?.hold : shownW}
                 <span className="u">{curEx.bodyweight ? "s / side" : curEx.barbell ? "kg plates" : "kg"}</span>
               </div>
-              {curEx.barWeight && sug?.weight > 0 && (
+              {loggedW != null && loggedW !== sug?.weight && (
+                <div className="total-line">suggested {sug?.weight}kg</div>
+              )}
+              {curEx.barWeight && shownW > 0 && (
                 <div className="total-line">
-                  = <strong className="tnum">{parseFloat(((sug?.weight||0) + curEx.barWeight).toFixed(2))}kg</strong> total ({curEx.barWeight}kg bar)
+                  = <strong className="tnum">{parseFloat(((shownW||0) + curEx.barWeight).toFixed(2))}kg</strong> total ({curEx.barWeight}kg bar)
                 </div>
               )}
               {/* Plate diagram */}
-              {curEx.barbell && sug?.weight > 0 && (() => {
-                const plates = renderPlates(sug.weight);
+              {curEx.barbell && shownW > 0 && (() => {
+                const plates = renderPlates(shownW);
                 if (!plates || !plates.length) return (
                   <div className="total-line" style={{marginTop:14}}>Bar only</div>
                 );
                 return (
                   <>
-                    <div className="barbell" aria-label={`Plates per side: ${formatPlateBreakdown(sug.weight)}`}>
+                    <div className="barbell" aria-label={`Plates per side: ${formatPlateBreakdown(shownW)}`}>
                       <div className="sleeve-end" />
                       <div className="plates-group left">
                         {plates.map(p => (
@@ -6993,7 +7019,7 @@ function SessionLogger({ dayName, plan: planProp, workoutLogs, onFinish, onCance
                     <div className="barbell-legend">
                       <span>{curEx.barWeight}kg bar</span>
                       <span className="sep">·</span>
-                      <span className="per-side">{formatPlateBreakdown(sug.weight)}</span>
+                      <span className="per-side">{formatPlateBreakdown(shownW)}</span>
                       <span>per side</span>
                     </div>
                   </>
@@ -7009,7 +7035,8 @@ function SessionLogger({ dayName, plan: planProp, workoutLogs, onFinish, onCance
               {!curEx.barbell && !curEx.bodyweight && (() => {
                 const own = exStep(curEx.name);
                 const cur = getBaseIncrement(getEquipmentType(curEx.name), own);
-                const pick = v => { setExStep(curEx.name, v); setStepsVer(n => n + 1); setStepOpen(null); };
+                const pick = v => { setExStep(curEx.name, v); setStepsVer(n => n + 1); setStepOpen(null); setStepDraft(""); };
+                const typed = num(stepDraft);
                 return (
                   <div className="step-row">
                     <button className="step-btn" onClick={() => setStepOpen(stepOpen === curEx.name ? null : curEx.name)}>
@@ -7017,9 +7044,10 @@ function SessionLogger({ dayName, plan: planProp, workoutLogs, onFinish, onCance
                     </button>
                     {stepOpen === curEx.name && (
                       <div className="step-chips">
-                        {STEP_CHOICES.map(v => (
-                          <button key={v} className={`step-chip tnum ${own === v ? "on" : ""}`} onClick={() => pick(v)}>{v}</button>
-                        ))}
+                        <input className="step-input tnum" value={stepDraft} onChange={e => setStepDraft(e.target.value)}
+                          placeholder={String(cur)} type="text" inputMode="decimal" aria-label="kg per step" autoFocus/>
+                        <span className="step-kg">kg</span>
+                        <button className="step-chip on" disabled={!(typed > 0)} onClick={() => pick(typed)}>Save</button>
                         {own && <button className="step-chip reset" onClick={() => pick(null)}>default</button>}
                       </div>
                     )}
@@ -8971,7 +8999,7 @@ function StatsTab({ stats, setStats, phase, theme, setTheme }) {
             </button>
           ))}
         </div>
-        <div className="app-version">Gym Tracker · v10.5 — Upper / Lower</div>
+        <div className="app-version">Gym Tracker · v10.6 — Upper / Lower</div>
       </div>
 
       <PushToggle />
