@@ -589,8 +589,18 @@ console.log("\n── Stall counter: double progression is not a stall ──");
   const held = A.calcNextWeight(rdl, { ...sess("Full Body A","Romanian Deadlift",[S(20,10,8),S(20,9,8),S(20,9,8)],2),
                                         ...sess("Full Body A","Romanian Deadlift",[S(20,10,8),S(20,10,8),S(20,9,8)],7) });
   check("two flat rounds at RPE 8 hold rather than reset", held.status !== "stall-reset" && held.weight === 20, `${held.weight} ${held.status}`);
-  const regressed = A.calcNextWeight(sq, two([S(32.5,5,8),S(32.5,5,8),S(32.5,5,9)], [S(32.5,8,8),S(32.5,7,8),S(32.5,7,9)]));
-  check("a genuine regression (22 → 15 reps, pushed) still resets", regressed.status === "stall-reset", regressed.status);
+  // v10.7: the "pushed" line is RPE 8.5, and reps falling a rep per set counts
+  // whatever the RPE. One bad day after an honest round holds; a pushed round
+  // followed by reps falling resets.
+  const badDay = A.calcNextWeight(sq, two([S(32.5,5,8),S(32.5,5,8),S(32.5,5,9)], [S(32.5,8,8),S(32.5,7,8),S(32.5,7,9)]));
+  check("one bad day after an honest round holds the weight", badDay.status !== "stall-reset" && badDay.weight === 32.5, `${badDay.weight} ${badDay.status}`);
+  const regressed = A.calcNextWeight(sq, two([S(32.5,5,8),S(32.5,5,8),S(32.5,5,9)], [S(32.5,8,9),S(32.5,7,9),S(32.5,7,10)]));
+  check("a genuine regression (pushed, then 22 → 15 reps) still resets", regressed.status === "stall-reset", regressed.status);
+  // The bench that triggered v10.7: 6·6·6·6 @8,8,9,9 → 6·6·5·6 @8,8,8,9.
+  const bp = A.UPPERLOWER["Upper A"].exercises.find(e => e.name === "Bench Press");
+  const bt = (d, sets) => ({ ["b"+d]: { day: "Upper A", ts: Date.now() - d*864e5, date: "x", abandoned: [], exercises: { "Bench Press": sets } } });
+  const bench = A.calcNextWeight(bp, { ...bt(1, [S(35,6,8),S(35,6,8),S(35,5,8),S(35,6,9)]), ...bt(15, [S(35,6,8),S(35,6,8),S(35,6,9),S(35,6,9)]) });
+  check(`bench at protocol RPE isn't reset (${bench.weight} ${bench.status})`, bench.weight === 35 && bench.status !== "stall-reset");
   check("the note counts the sessions honestly", /2 sessions/.test(regressed.note), regressed.note);
   const ext = ex("FULLBODY", "Full Body B", "Overhead DB Extension"); // tier 3
   const iso2 = A.calcNextWeight(ext, { ...sess("Full Body B","Overhead DB Extension",[S(12.5,13,8),S(12.5,12,8),S(12.5,10,10)],2),
@@ -761,6 +771,20 @@ console.log("\n── v10.6: steps from the stack's real numbers, notes he can r
   const cr = A.UPPERLOWER["Lower B"].exercises.find(e => e.name === "Calf Raise");
   const c = A.calcNextWeight(cr, mk("Lower A", "Calf Raise", 30, [14,14,14,14], 8));
   check(`same-weight carry-over doesn't claim it starts light (${c.note})`, c.weight === 30 && !/stalled|lighter/.test(c.note));
+}
+
+console.log("\n── v10.7: an exercise on both days has one history ──");
+{
+  const at = d => Date.now() - d*864e5;
+  const L = (day, d, w, reps) => ({ [day+d]: { day, ts: at(d), date: "x", abandoned: [],
+    exercises: { "Calf Raise": reps.map(r => ({ weight: String(w), reps: String(r), completed: true, rpe: 8 })) } } });
+  const cb = A.UPPERLOWER["Lower B"].exercises.find(e => e.name === "Calf Raise");
+  // Lower A moved to 35 most recently; Lower B's own last was 30.
+  const r = A.calcNextWeight(cb, { ...L("Lower A", 2, 35, [12,12,12,12]), ...L("Lower B", 6, 30, [15,15,15,15]) });
+  check(`Lower B calves follow the newest session from either day (${r.weight})`, r.weight === 35);
+  // A different rep range is a different job: PHUL's two Leg Curls stay separate.
+  const lp = A.PHUL["Lower Power"].exercises.find(e => e.name === "Leg Curl");
+  check("different rep ranges keep separate histories", !A.historyDays ? true : !A.historyDays(lp).has("Lower Hypertrophy"));
 }
 
 console.log("\n── v10: machine numbers don't cross gyms ──");

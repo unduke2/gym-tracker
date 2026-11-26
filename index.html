@@ -3757,6 +3757,20 @@ function calcNextHold(exercise, logs) {
   return { ...base, hold: Math.min(maxS, worst + 5), status: "same", note: `Shortest set last time was ${worst}s. Beat it.` };
 }
 
+// Days whose sessions count as this exercise's history (v10.7): its own day,
+// plus any other day of the same program with the same exercise at the same
+// rep range. Upper/Lower repeats lateral raises, calves, leg curls and leg
+// extensions on both days; tracked per day, each moved half as fast and the two
+// drifted apart (calves 35 on Lower A, 30 on Lower B). A different rep range
+// still means a different job, so those stay separate (PHUL).
+function historyDays(exercise) {
+  const days = new Set([exercise.day]);
+  const prog = Object.values(PROGRAMS).find(p => p.days[exercise.day]);
+  if (prog) for (const [d, plan] of Object.entries(prog.days))
+    if (plan.exercises.some(e => e.name === exercise.name && e.repRange === exercise.repRange)) days.add(d);
+  return days;
+}
+
 function calcNextWeight(exercise, logs) {
   if (exercise.bodyweight && exercise.unit === "s") return calcNextHold(exercise, logs);
   const eq = getEquipmentType(exercise.name);
@@ -3776,8 +3790,9 @@ function calcNextWeight(exercise, logs) {
   // misfire the crush/progress branches. The partial data is still in the log
   // for reference; it just doesn't drive the weight suggestion.
   const history = [];
+  const days = historyDays(exercise);
   for (const [, session] of Object.entries(logs).sort((a,b) => b[1].ts - a[1].ts)) {
-    if (session.day === exercise.day) {
+    if (days.has(session.day)) {
       if (session.abandoned?.includes(exercise.name)) continue;
       const sets = session.exercises?.[exercise.name];
       if (sets?.length > 0 && sets.some(isScorable)) {
@@ -3798,7 +3813,7 @@ function calcNextWeight(exercise, logs) {
     // data shouldn't drive progression, but it IS a record of "this is what you
     // last had loaded."
     for (const [, session] of Object.entries(logs).sort((a,b) => b[1].ts - a[1].ts)) {
-      if (session.day !== exercise.day) continue;
+      if (!days.has(session.day)) continue;
       const sets = session.exercises?.[exercise.name];
       if (!sets?.length) continue;
       const filled = sets.filter(s => num(s.weight) > 0);
@@ -3914,15 +3929,21 @@ function calcNextWeight(exercise, logs) {
     if (sReps.every(r => r >= maxR)) break; // crushed it — not a stall
     const sRpe = sFilled.map(s => s.rpe).filter(v => typeof v === "number" && v > 0);
     const sAvg = sRpe.length ? sRpe.reduce((a, b) => a + b, 0) / sRpe.length : null;
-    const pushed = sAvg === null || sAvg > 8 || sReps.some(r => r < minR);
+    // 8.5, not 8 (v10.7): same reason as branch 2a — the last set of an honest
+    // leave-2-reps round drifts to a 9. Bench 6·6·6·6 then 6·6·5·6 at RPE 8–9
+    // was reset 35 → 32.5 for following the protocol.
+    // Reps compared per set, so a 3-set round and a 4-set round compare fairly.
+    const prev = history[i + 1]?.sets.filter(isScorable) || [];
+    const samePrev = prev.length && Math.abs(num(prev[0].weight) - lastWeight) < 1e-9;
+    const perSet = a => a.reduce((t, r) => t + r, 0) / a.length;
+    const thisAvg = perSet(sReps), prevAvg = samePrev ? perSet(prev.map(s => num(s.reps))) : null;
+    // Reps falling a whole rep per set at the same weight is going backwards,
+    // whatever the RPE says (22 → 15 reps at ~8.3 is not "holding back").
+    const fell = prevAvg !== null && thisAvg <= prevAvg - 1;
+    const pushed = sAvg === null || sAvg > 8.5 || sReps.some(r => r < minR) || fell;
     if (!pushed) break;                      // held back on purpose — not a stall
     stallCount++;
-    const prev = history[i + 1]?.sets.filter(isScorable) || [];
-    if (prev.length && Math.abs(num(prev[0].weight) - lastWeight) < 1e-9) {
-      const prevTotal = prev.reduce((a, s) => a + num(s.reps), 0);
-      const thisTotal = sReps.reduce((a, b) => a + b, 0);
-      if (thisTotal > prevTotal) break;      // reps moved — that's progress
-    }
+    if (prevAvg !== null && thisAvg > prevAvg) break;   // reps moved — that's progress
   }
 
   // ─── Layoff detection ───────────────────────────────────────────────────
@@ -8999,7 +9020,7 @@ function StatsTab({ stats, setStats, phase, theme, setTheme }) {
             </button>
           ))}
         </div>
-        <div className="app-version">Gym Tracker · v10.6 — Upper / Lower</div>
+        <div className="app-version">Gym Tracker · v10.7 — Upper / Lower</div>
       </div>
 
       <PushToggle />
