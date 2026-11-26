@@ -1337,8 +1337,8 @@ button { cursor: pointer; }
 .rpe-head .v.none { color: var(--ink-4); font-weight: 500; }
 .rpe-grid {
   display: grid;
-  grid-template-columns: repeat(10, 1fr);
-  gap: 4px;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
 }
 .rpe-grid button {
   background: var(--card-2);
@@ -3607,29 +3607,39 @@ function isScorable(s) {
   return w > 0 && Number.isFinite(r) && r > 0;
 }
 
-// What each set really had in it (v10.8): reps + the reps left in the tank.
-// RPE 8 is 2 left, so 7@8 and 8@9 are the same set (9), and 13@8 on a 15
-// target counts as 15 — it used to count as 13, which punished stopping short
-// on purpose (the leave-2-reps rule, closing time, a point already proven).
-//  - Credit is capped at 2 reps (RPE 7 or easier counts as 8): lifters
-//    underestimate what's left by ~1 rep on average (Halperin 2022), and least
-//    accurately far from failure.
-//  - Sets over 12 reps get at most 1: accuracy is worst on long sets.
-//  - No RPE, no credit.
+// What each set really had in it (v10.8/10.9 — his design): reps + reps left
+// in the tank. RPE ≤7 · 8 · 9 · 10 = 3+ · 2 · 1 · 0 left, so 7@8 and 8@9 are the
+// same set (9), and 13@8 on a 15 target counts as 15. It used to count as 13,
+// which punished stopping short on purpose — the leave-2-reps rule the app
+// prescribes, closing time, a point already proven.
+//  - No cap: lifters UNDER-estimate what's left by ~1 rep (Halperin 2022), more
+//    on long sets, so an honest RPE errs cautious. The guard against a bad
+//    claim is elsewhere: credit alone earns one step, never two (see CRUSH).
+//  - No RPE, no credit. A set to failure (RPE 10) counts exactly as done.
 //  - Later sets correct earlier ones: fatigue only builds across sets at one
 //    weight, so a set had at least what the next one proved. He used to fix
 //    this by hand, lowering the previous set's RPE; the logged RPE stays as
 //    entered, only the estimate is corrected.
 // `sets` must be scorable sets at one weight, in the order they were done.
-function effectiveReps(sets) {
+// The only RPE values the app tells apart (v10.9): ≤7 (3+ left), 8, 9, 10.
+// Ten buttons asked for choices that changed nothing. ≤7 is stored as 7, and
+// old logs with 5 or 6 light the ≤7 button.
+const RPE_CHOICES = [[7, "≤7"], [8, "8"], [9, "9"], [10, "10"]];
+function rpeBucket(v) { return v == null ? null : v <= 7 ? 7 : Math.round(v); }
+function RPE_LABEL(v) {
+  const b = rpeBucket(v);
+  return b === 7 ? "≤7 · 3+ left" : b === 8 ? "8 · 2 left" : b === 9 ? "9 · 1 left" : "10 · nothing left";
+}
+
+function effectiveReps(sets, carry = true) {
   const est = sets.map(s => {
     const r = num(s.reps);
     const p = typeof s.rpe === "number" && s.rpe > 0 ? s.rpe : null;
     if (p === null) return r;
-    const credit = Math.max(0, Math.min(r > 12 ? 1 : 2, 10 - Math.max(p, 8)));
+    const credit = p <= 7 ? 3 : Math.max(0, 10 - p);
     return r + credit;
   });
-  for (let i = est.length - 2; i >= 0; i--) est[i] = Math.max(est[i], est[i + 1]);
+  if (carry) for (let i = est.length - 2; i >= 0; i--) est[i] = Math.max(est[i], est[i + 1]);
   return est;
 }
 
@@ -3881,6 +3891,10 @@ function calcNextWeight(exercise, logs) {
   const doneReps  = judgeSets.map(s => num(s.reps)).filter(Number.isFinite);
   // Judged on what the sets had in them, not only what was done — see effectiveReps.
   const reps      = effectiveReps(judgeSets.filter(s => Number.isFinite(num(s.reps))));
+  // Each set's own reps + reps left, before later sets correct it. The +2 rule
+  // reads these, so one all-out finisher can't hand a double jump to the sets
+  // before it (5·5·12 on 3–5 was the observed case).
+  const ownReps   = effectiveReps(judgeSets.filter(s => Number.isFinite(num(s.reps))), false);
   const setCount  = reps.length;
   if (!setCount) {
     const w = snap(lastWeight, eq, step, anchor);
@@ -3908,10 +3922,6 @@ function calcNextWeight(exercise, logs) {
   // used to sum to "+7 over top" and fire a double-increment every session,
   // which walked the weight up far past what three honest sets could hold.
   const minOverTop       = Math.max(0, worstReps - maxR);
-  // Double jumps and branch 2a read what was DONE: both already exist to reward
-  // RPE, so feeding them credited reps would count the same reps in reserve twice.
-  const doneOverTop      = Math.max(0, Math.min(...doneReps) - maxR);
-  const donePerf         = (doneReps.reduce((a, b) => a + b, 0) - minTotalReps) / span;
   // A wide rep spread across sets at the same weight means the last set was a
   // burnout, not a working set. When that's the pattern, average RPE stops being
   // a trustworthy "was this easy?" signal — the prescribed sets can read as easy
@@ -3999,58 +4009,31 @@ function calcNextWeight(exercise, logs) {
 
   const decide = () => {
 
-  // 1. CRUSH — EVERY set beat the top of the range. Measured on the weakest set
-  //    so one big finisher set can't manufacture a double jump on its own.
-  if (allTop && doneOverTop >= 1) {
-    const inc  = (grinding || bigStep) ? baseInc : baseInc * 2;   // near-max effort → temper the jump
+  // 1. CRUSH (+2 steps) — every set reached the top + 3 counting reps left,
+  //    AND every set actually did the top reps. One rule, replacing three
+  //    (beat-the-top, top-at-easy-RPE, and 2a's RPE-8 step): reps in the tank
+  //    can earn one step on their own, two needs the reps done too, so one
+  //    optimistic RPE can't double-jump. Never on a step that's already >15%
+  //    of the load (bigStep).
+  if (allTop && ownReps.every(r => r >= maxR + 3) && doneAllTop && !bigStep) {
+    const inc  = baseInc * 2;
     const next = snap(lastWeight + inc, eq, step, anchor);
     return {
       weight: next, status: "crush", increment: inc, eq,
-      note: grinding
-        ? `↑ +${inc}kg — every set beat ${maxR} reps, but at RPE ~${rpeShow}. Solid bump.`
-        : bigStep ? `↑ +${inc}kg — every set beat ${maxR} reps. One step — it's a big one.` : `↑↑ +${inc}kg — every set beat ${maxR} reps. Big jump.`
+      note: `↑↑ +${inc}kg — every set did ${maxR} with 3+ left. Too light — big jump.`
     };
   }
 
-  // 2. PROGRESS — all sets hit top
+  // 2. PROGRESS (+1 step) — every set reached the top of the range, counting
+  //    the reps left in the tank (effectiveReps). Under the leave-2-reps rule
+  //    this is the success condition: 6@8 on a 5–8 bench is 8.
   if (allTop) {
-    // Hit every top rep AND it felt easy → there's clear headroom, jump harder.
-    // The double jump still needs the reps actually done: credit already
-    // counted the easy RPE once, and counting it twice would jump on 13@7.
-    if (rpeEasy && !burnoutPattern && !bigStep && doneAllTop) {
-      const next = snap(lastWeight + baseInc * 2, eq, step, anchor);
-      return {
-        weight: next, status: "crush", increment: baseInc * 2, eq,
-        note: `↑↑ +${baseInc*2}kg — all sets at ${maxR} reps, RPE ~${rpeShow} (easy). Jump.`
-      };
-    }
     const next = snap(lastWeight + baseInc, eq, step, anchor);
     return {
       weight: next, status: "increase", increment: baseInc, eq,
-      note: grinding
-        ? `↑ +${baseInc}kg — all sets hit ${maxR}. You're at RPE ~${rpeShow} though — stop a rep earlier this time.`
-        : `↑ +${baseInc}kg — all sets hit ${maxR} reps.`
+      note: credited ? `↑ +${baseInc}kg — every set reached ${maxR} counting reps left (${doneReps.join("·")} ≈ ${reps.join("·")}).`
+                     : `↑ +${baseInc}kg — all sets hit ${maxR} reps.`
     };
-  }
-
-  // 2a. CLEAN PROGRESS — every set landed inside the range, nothing failed, and
-  //     it was done at or under the effort target. Under the leave-2-reps
-  //     protocol for compounds this IS the success condition: without this
-  //     branch the only route to more weight is hitting the top of the range on
-  //     every set, which can only be done by training to failure — so the
-  //     algorithm would be quietly punishing the exact behaviour it asks for.
-  //     Requires mid-range or better, so it builds reps before it adds load.
-  //     The RPE cap is 8.5, not 8: the last set of a leave-2-reps round drifts
-  //     to a 9 as a matter of course, and 8,8,9 averaging out to a "no" sent
-  //     clean squat sessions into the stall counter instead.
-  if (failedSets === 0 && (exercise.tier || 3) <= 2 && avgRpe !== null && avgRpe <= 8.5 && donePerf >= 0.5) {
-    const next = snap(lastWeight + baseInc, eq, step, anchor);
-    if (next > lastWeight) {
-      return {
-        weight: next, status: "increase", increment: baseInc, eq,
-        note: `↑ +${baseInc}kg — all sets in range at RPE ~${rpeShow}, nothing forced. That's how it should look.`
-      };
-    }
   }
 
   // 2b. FATIGUE HOLD — this exercise sits late in the session and had a bad
@@ -4111,36 +4094,15 @@ function calcNextWeight(exercise, logs) {
     };
   }
 
-  // 8. STRONG HOLD — no fails, close to top.
+  // 8. STRONG HOLD — no fails, close to top. Load goes up only through branch
+  //    1 or 2 (v10.9): an easy RPE is already counted as reps left.
   if (perf >= 0.75) {
-    // Close to top AND it felt easy → don't sit here, add load now.
-    if (rpeEasy) {
-      const inc  = eq === "dumbbell_light" ? dbIncrement(lastWeight, step) : baseInc;
-      const next = snap(lastWeight + inc, eq, step, anchor);
-      if (next > lastWeight) {
-        return {
-          weight: next, status: "increase", increment: inc, eq,
-          note: `↑ +${inc}kg — ${repsTxt} at RPE ~${rpeShow} (easy). Room to climb.`
-        };
-      }
-    }
     // Near-max effort already → consolidate this weight before adding load.
     if (grinding) {
       return {
         weight: lastWeight, status: "same", increment: baseInc, eq,
         note: `${repsTxt} at RPE ~${rpeShow}. Own this weight before adding.`
       };
-    }
-    // Micro-progression for light dumbbells (rep-only default).
-    if (eq === "dumbbell_light") {
-      const microInc = dbIncrement(lastWeight, step);
-      const next = snap(lastWeight + microInc, eq, step, anchor);
-      if (next > lastWeight) {
-        return {
-          weight: next, status: "micro-up", increment: microInc, eq,
-          note: `↑ +${microInc}kg — strong session (${repsTxt}).`
-        };
-      }
     }
     return {
       weight: lastWeight, status: "same", increment: baseInc, eq,
@@ -7241,14 +7203,15 @@ function SessionLogger({ dayName, plan: planProp, workoutLogs, onFinish, onCance
                     <div className="rpe-head">
                       <span className="k">RPE <em>(optional)</em></span>
                       <span className={`v ${!pendingRpe?"none":""}`}>
-                        {pendingRpe ? `${pendingRpe}/10 · ${pendingRpe<=6?"easy":pendingRpe<=8?"hard":pendingRpe===9?"1 left":"max"}` : "how hard?"}
+                        {pendingRpe ? RPE_LABEL(pendingRpe) : "reps left?"}
                       </span>
                     </div>
                     <div className="rpe-grid">
-                      {[1,2,3,4,5,6,7,8,9,10].map(n => {
-                        const cls = pendingRpe===n ? "on" : n>=9 ? "hard" : n>=7 ? "mid" : "";
+                      {RPE_CHOICES.map(([n, label]) => {
+                        const on = rpeBucket(pendingRpe) === n;
+                        const cls = on ? "on" : n>=9 ? "hard" : n>=8 ? "mid" : "";
                         return (
-                          <button key={n} onClick={() => setPendingRpe(pendingRpe===n?null:n)} className={cls}>{n}</button>
+                          <button key={n} onClick={() => setPendingRpe(on?null:n)} className={cls}>{label}</button>
                         );
                       })}
                     </div>
@@ -7298,13 +7261,16 @@ function SessionLogger({ dayName, plan: planProp, workoutLogs, onFinish, onCance
               <div className="rpe-block" style={{marginTop:12}}>
                 <div className="rpe-head">
                   <span className="k">RPE</span>
-                  <span className={`v ${!editRpe?"none":""}`}>{editRpe ? `${editRpe}/10` : "not set"}</span>
+                  <span className={`v ${!editRpe?"none":""}`}>{editRpe ? RPE_LABEL(editRpe) : "not set"}</span>
                 </div>
                 <div className="rpe-grid">
-                  {[1,2,3,4,5,6,7,8,9,10].map(n => (
-                    <button key={n} onClick={() => setEditRpe(editRpe===n?null:n)}
-                      className={editRpe===n ? "on" : n>=9 ? "hard" : n>=7 ? "mid" : ""}>{n}</button>
-                  ))}
+                  {RPE_CHOICES.map(([n, label]) => {
+                    const on = rpeBucket(editRpe) === n;
+                    return (
+                      <button key={n} onClick={() => setEditRpe(on?null:n)}
+                        className={on ? "on" : n>=9 ? "hard" : n>=8 ? "mid" : ""}>{label}</button>
+                    );
+                  })}
                 </div>
               </div>
               <div className="btn-row" style={{marginTop:14}}>
@@ -9056,7 +9022,7 @@ function StatsTab({ stats, setStats, phase, theme, setTheme }) {
             </button>
           ))}
         </div>
-        <div className="app-version">Gym Tracker · v10.8 — Upper / Lower</div>
+        <div className="app-version">Gym Tracker · v10.9 — Upper / Lower</div>
       </div>
 
       <PushToggle />

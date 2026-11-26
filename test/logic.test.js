@@ -21,8 +21,10 @@ console.log("\n── Progression: patterns that used to misfire ──");
 check("a weight dropped mid-exercise drives the next suggestion",
   A.calcNextWeight(ex("FULLBODY", "Full Body A", "Bench Press"),
     sess("Full Body A", "Bench Press", [S(35,4,10), S(30,8,8), S(30,8,8)])).weight === 32.5);
+// v10.9: a burnout finisher may lift the earlier sets to one step (later sets
+// correct earlier ones), but never to two — the +2 rule reads each set's own reps.
 check("AMRAP burnout set (5,5,12 on 3-5) is not a CRUSH",
-  A.calcNextWeight(squat, sess("Lower Power", "Squat", [S(42.5,5,6), S(42.5,5,6), S(42.5,12,9)])).weight === 45);
+  A.calcNextWeight(squat, sess("Lower Power", "Squat", [S(42.5,5,8), S(42.5,5,8), S(42.5,12,9)])).weight === 45);
 check("a genuine crush still double-jumps",
   A.calcNextWeight(squat, sess("Lower Power", "Squat", [S(40,6,7), S(40,7,7), S(40,6,8)])).status === "crush");
 check("ramp-up (40,50,50) anchors on the working weight, not set 1",
@@ -793,8 +795,9 @@ console.log("\n── v10.8: reps in the tank count ──");
   const E = sets => A.effectiveReps(sets).join(",");
   // "7 at RPE 8 and 8 at RPE 9 — shouldn't those be the same?"
   check("7@8 and 8@9 are the same set (9)", E([S(7,8)]) === "9" && E([S(8,9)]) === "9");
-  check("credit is capped at 2 — RPE 6 counts as 8", E([S(7,6)]) === "9");
-  check("over 12 reps, at most 1 rep of credit", E([S(13,8)]) === "14" && E([S(12,8)]) === "14");
+  check("RPE 7 or easier counts as 3 left", E([S(7,6)]) === "10" && E([S(7,7)]) === "10");
+  check("no special rule above 12 reps — 13@8 is 15", E([S(13,8)]) === "15");
+  check("old 5s and 6s light the ≤7 button", A.rpeBucket(5) === 7 && A.rpeBucket(8) === 8);
   check("no RPE, no credit", E([{ weight: "30", reps: "7", completed: true }]) === "7");
   // "if I did the same reps or more at the same RPE, I lowered the previous set's RPE"
   check("a later set corrects an earlier one", E([S(7,8), S(8,8)]) === "10,10");
@@ -810,7 +813,17 @@ console.log("\n── v10.8: reps in the tank count ──");
   const fail = A.calcNextWeight(pd, one("Upper A", "Pec Deck", 30, [[14,8],[14,8],[14,9],[13,10]]));
   check("a last set to failure that falls short still holds", fail.weight === 30);
   const easy = A.calcNextWeight(pd, one("Upper A", "Pec Deck", 30, [[13,7],[13,7],[13,7],[13,7]]));
-  check(`credit earns one step, never a double jump (${easy.weight})`, easy.weight <= 35);
+  check(`credit alone earns one step, never two (${easy.weight})`, easy.weight === 35);
+  // The table he was shown: 15@≤7 on every set is +2; 17@10 is +1; 13@9 holds.
+  const two = A.calcNextWeight(pd, one("Upper A", "Pec Deck", 40, [[15,7],[15,7],[15,7],[15,7]]));
+  check(`15@≤7 every set: +2 steps (${two.weight} ${two.status})`, two.weight === 50 && two.status === "crush");
+  const fail17 = A.calcNextWeight(pd, one("Upper A", "Pec Deck", 30, [[17,10],[17,10],[17,10],[17,10]]));
+  check(`17@10 every set: +1 (${fail17.weight})`, fail17.weight === 35);
+  const hold = A.calcNextWeight(pd, one("Upper A", "Pec Deck", 30, [[13,9],[13,9],[13,9],[13,9]]));
+  check(`13@9 every set: holds (${hold.weight})`, hold.weight === 30);
+  const bp = A.UPPERLOWER["Upper A"].exercises.find(e => e.name === "Bench Press");
+  const b6 = A.calcNextWeight(bp, one("Upper A", "Bench Press", 35, [[6,8],[6,8],[6,8],[6,8]]));
+  check(`bench 6@8 on 5–8: +2.5 (${b6.weight})`, b6.weight === 37.5);
   const short = A.calcNextWeight(pd, one("Upper A", "Pec Deck", 30, [[12,10],[11,10],[10,10],[10,10]]));
   check("reps done at failure get no credit — holds", short.weight === 30);
 }
