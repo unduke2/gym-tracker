@@ -766,11 +766,11 @@ console.log("\n── v10.6: steps from the stack's real numbers, notes he can r
   // 10-15 is every set in range; the note must not read like a failing grade.
   const oh = A.UPPERLOWER["Upper B"].exercises.find(e => e.name === "Overhead DB Extension");
   const r = A.calcNextWeight(oh, mk("Upper B", "Overhead DB Extension", 10, [10,10,10], 9));
-  check(`notes show reps against the range (${r.note})`, /10·10·10 on 10–15/.test(r.note) && !/% of target/.test(r.note));
+  check(`notes show reps against the range (${r.note})`, /10·10·10 (\(≈[\d·]+\) )?on 10–15/.test(r.note) && !/% of target/.test(r.note));
   // One prior session isn't a stall, and a carry-over at the same weight isn't "light".
-  const cr = A.UPPERLOWER["Lower B"].exercises.find(e => e.name === "Calf Raise");
-  const c = A.calcNextWeight(cr, mk("Lower A", "Calf Raise", 30, [14,14,14,14], 8));
-  check(`same-weight carry-over doesn't claim it starts light (${c.note})`, c.weight === 30 && !/stalled|lighter/.test(c.note));
+  const lc = A.UPPERLOWER["Lower A"].exercises.find(e => e.name === "Standing Leg Curl");
+  const c = A.calcNextWeight(lc, mk("Lower A", "Seated Leg Curl", 20, [10,10,10,10], 10));
+  check(`same-weight carry-over doesn't claim it starts light (${c.note})`, c.weight === 20 && !/stalled|lighter/.test(c.note));
 }
 
 console.log("\n── v10.7: an exercise on both days has one history ──");
@@ -785,6 +785,34 @@ console.log("\n── v10.7: an exercise on both days has one history ──");
   // A different rep range is a different job: PHUL's two Leg Curls stay separate.
   const lp = A.PHUL["Lower Power"].exercises.find(e => e.name === "Leg Curl");
   check("different rep ranges keep separate histories", !A.historyDays ? true : !A.historyDays(lp).has("Lower Hypertrophy"));
+}
+
+console.log("\n── v10.8: reps in the tank count ──");
+{
+  const S = (r, rpe) => ({ weight: "30", reps: String(r), completed: true, rpe });
+  const E = sets => A.effectiveReps(sets).join(",");
+  // "7 at RPE 8 and 8 at RPE 9 — shouldn't those be the same?"
+  check("7@8 and 8@9 are the same set (9)", E([S(7,8)]) === "9" && E([S(8,9)]) === "9");
+  check("credit is capped at 2 — RPE 6 counts as 8", E([S(7,6)]) === "9");
+  check("over 12 reps, at most 1 rep of credit", E([S(13,8)]) === "14" && E([S(12,8)]) === "14");
+  check("no RPE, no credit", E([{ weight: "30", reps: "7", completed: true }]) === "7");
+  // "if I did the same reps or more at the same RPE, I lowered the previous set's RPE"
+  check("a later set corrects an earlier one", E([S(7,8), S(8,8)]) === "10,10");
+  check("…and never drags one down", E([S(9,8), S(7,9)]) === "11,8");
+  // "14 reps at RPE 8 wasn't counted as hitting the target"
+  const ts = Date.now() - 2*864e5;
+  const one = (day, name, w, sets) => ({ k: { day, ts, date: "x", abandoned: [], exercises: { [name]: sets.map(([r, p]) => ({ weight: String(w), reps: String(r), completed: true, rpe: p })) } } });
+  const pd = A.UPPERLOWER["Upper A"].exercises.find(e => e.name === "Pec Deck"); // 10-15, tier 3
+  const hit = A.calcNextWeight(pd, one("Upper A", "Pec Deck", 30, [[14,8],[14,8],[14,9],[15,10]]));
+  check(`14@8 on a 15 target counts as hitting it (${hit.weight} ${hit.status})`, hit.weight > 30 && hit.status === "increase");
+  // A set taken to failure is the one number that isn't a guess: 13 at RPE 10
+  // means 13, whatever the earlier sets claimed.
+  const fail = A.calcNextWeight(pd, one("Upper A", "Pec Deck", 30, [[14,8],[14,8],[14,9],[13,10]]));
+  check("a last set to failure that falls short still holds", fail.weight === 30);
+  const easy = A.calcNextWeight(pd, one("Upper A", "Pec Deck", 30, [[13,7],[13,7],[13,7],[13,7]]));
+  check(`credit earns one step, never a double jump (${easy.weight})`, easy.weight <= 35);
+  const short = A.calcNextWeight(pd, one("Upper A", "Pec Deck", 30, [[12,10],[11,10],[10,10],[10,10]]));
+  check("reps done at failure get no credit — holds", short.weight === 30);
 }
 
 console.log("\n── v10: machine numbers don't cross gyms ──");

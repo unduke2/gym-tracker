@@ -3607,6 +3607,32 @@ function isScorable(s) {
   return w > 0 && Number.isFinite(r) && r > 0;
 }
 
+// What each set really had in it (v10.8): reps + the reps left in the tank.
+// RPE 8 is 2 left, so 7@8 and 8@9 are the same set (9), and 13@8 on a 15
+// target counts as 15 — it used to count as 13, which punished stopping short
+// on purpose (the leave-2-reps rule, closing time, a point already proven).
+//  - Credit is capped at 2 reps (RPE 7 or easier counts as 8): lifters
+//    underestimate what's left by ~1 rep on average (Halperin 2022), and least
+//    accurately far from failure.
+//  - Sets over 12 reps get at most 1: accuracy is worst on long sets.
+//  - No RPE, no credit.
+//  - Later sets correct earlier ones: fatigue only builds across sets at one
+//    weight, so a set had at least what the next one proved. He used to fix
+//    this by hand, lowering the previous set's RPE; the logged RPE stays as
+//    entered, only the estimate is corrected.
+// `sets` must be scorable sets at one weight, in the order they were done.
+function effectiveReps(sets) {
+  const est = sets.map(s => {
+    const r = num(s.reps);
+    const p = typeof s.rpe === "number" && s.rpe > 0 ? s.rpe : null;
+    if (p === null) return r;
+    const credit = Math.max(0, Math.min(r > 12 ? 1 : 2, 10 - Math.max(p, 8)));
+    return r + credit;
+  });
+  for (let i = est.length - 2; i >= 0; i--) est[i] = Math.max(est[i], est[i + 1]);
+  return est;
+}
+
 // ─── ONE-TIME DATA MIGRATION ──────────────────────────────────────────────────
 // Repairs historical damage from earlier versions. Idempotent and version-stamped
 // so it runs once. Each fix corresponds to a real corruption found in live data:
@@ -3852,7 +3878,9 @@ function calcNextWeight(exercise, logs) {
     return { weight: exercise.startWeight, status: "start", increment: baseInc, eq, note: `Start: ${exercise.startWeight}kg` };
   }
   const judgeSets = filledLast.filter(s => Math.abs(num(s.weight) - lastWeight) < 1e-9);
-  const reps      = judgeSets.map(s => num(s.reps)).filter(Number.isFinite);
+  const doneReps  = judgeSets.map(s => num(s.reps)).filter(Number.isFinite);
+  // Judged on what the sets had in them, not only what was done — see effectiveReps.
+  const reps      = effectiveReps(judgeSets.filter(s => Number.isFinite(num(s.reps))));
   const setCount  = reps.length;
   if (!setCount) {
     const w = snap(lastWeight, eq, step, anchor);
@@ -3868,21 +3896,27 @@ function calcNextWeight(exercise, logs) {
   // How the notes describe perf. "33% of target" read as a failing grade on a
   // session that was fine (9,9,10 on 8-12 is a third of the way UP the range),
   // so the notes show the reps against the range instead.
-  const repsTxt          = `${reps.join("·")} on ${minR}–${maxR}`;
+  const credited         = reps.some((r, i) => r !== doneReps[i]);
+  const repsTxt          = `${doneReps.join("·")}${credited ? ` (≈${reps.join("·")})` : ""} on ${minR}–${maxR}`;
   const worstReps        = Math.min(...reps);
   const worstDeficit     = Math.max(0, minR - worstReps);
   const failedSets       = reps.filter(r => r < minR).length;
   const allTop           = reps.every(r => r >= maxR);
+  const doneAllTop       = doneReps.every(r => r >= maxR);
   // Excess measured on the WEAKEST set, not the total. A single big last set is
   // a burnout/AMRAP set, not evidence the load was light: 5,5,12 on a 3-5 range
   // used to sum to "+7 over top" and fire a double-increment every session,
   // which walked the weight up far past what three honest sets could hold.
   const minOverTop       = Math.max(0, worstReps - maxR);
+  // Double jumps and branch 2a read what was DONE: both already exist to reward
+  // RPE, so feeding them credited reps would count the same reps in reserve twice.
+  const doneOverTop      = Math.max(0, Math.min(...doneReps) - maxR);
+  const donePerf         = (doneReps.reduce((a, b) => a + b, 0) - minTotalReps) / span;
   // A wide rep spread across sets at the same weight means the last set was a
   // burnout, not a working set. When that's the pattern, average RPE stops being
   // a trustworthy "was this easy?" signal — the prescribed sets can read as easy
   // purely because the finisher inflated the rep count.
-  const repSpread        = Math.max(...reps) - worstReps;
+  const repSpread        = Math.max(...doneReps) - Math.min(...doneReps); // a pattern in what was DONE
   const burnoutPattern   = repSpread >= Math.max(3, (maxR - minR) + 2);
 
   // ─── Fatigue context ────────────────────────────────────────────────────
@@ -3925,7 +3959,7 @@ function calcNextWeight(exercise, logs) {
     const sFilled = history[i].sets.filter(isScorable);
     if (!sFilled.length) break;
     if (Math.abs(num(sFilled[0].weight) - lastWeight) > 1e-9) break;
-    const sReps = sFilled.map(s => num(s.reps));
+    const sReps = effectiveReps(sFilled.filter(s => Math.abs(num(s.weight) - lastWeight) < 1e-9));
     if (sReps.every(r => r >= maxR)) break; // crushed it — not a stall
     const sRpe = sFilled.map(s => s.rpe).filter(v => typeof v === "number" && v > 0);
     const sAvg = sRpe.length ? sRpe.reduce((a, b) => a + b, 0) / sRpe.length : null;
@@ -3936,7 +3970,7 @@ function calcNextWeight(exercise, logs) {
     const prev = history[i + 1]?.sets.filter(isScorable) || [];
     const samePrev = prev.length && Math.abs(num(prev[0].weight) - lastWeight) < 1e-9;
     const perSet = a => a.reduce((t, r) => t + r, 0) / a.length;
-    const thisAvg = perSet(sReps), prevAvg = samePrev ? perSet(prev.map(s => num(s.reps))) : null;
+    const thisAvg = perSet(sReps), prevAvg = samePrev ? perSet(effectiveReps(prev.filter(s => Math.abs(num(s.weight) - lastWeight) < 1e-9))) : null;
     // Reps falling a whole rep per set at the same weight is going backwards,
     // whatever the RPE says (22 → 15 reps at ~8.3 is not "holding back").
     const fell = prevAvg !== null && thisAvg <= prevAvg - 1;
@@ -3967,7 +4001,7 @@ function calcNextWeight(exercise, logs) {
 
   // 1. CRUSH — EVERY set beat the top of the range. Measured on the weakest set
   //    so one big finisher set can't manufacture a double jump on its own.
-  if (allTop && minOverTop >= 1) {
+  if (allTop && doneOverTop >= 1) {
     const inc  = (grinding || bigStep) ? baseInc : baseInc * 2;   // near-max effort → temper the jump
     const next = snap(lastWeight + inc, eq, step, anchor);
     return {
@@ -3981,7 +4015,9 @@ function calcNextWeight(exercise, logs) {
   // 2. PROGRESS — all sets hit top
   if (allTop) {
     // Hit every top rep AND it felt easy → there's clear headroom, jump harder.
-    if (rpeEasy && !burnoutPattern && !bigStep) {
+    // The double jump still needs the reps actually done: credit already
+    // counted the easy RPE once, and counting it twice would jump on 13@7.
+    if (rpeEasy && !burnoutPattern && !bigStep && doneAllTop) {
       const next = snap(lastWeight + baseInc * 2, eq, step, anchor);
       return {
         weight: next, status: "crush", increment: baseInc * 2, eq,
@@ -4007,7 +4043,7 @@ function calcNextWeight(exercise, logs) {
   //     The RPE cap is 8.5, not 8: the last set of a leave-2-reps round drifts
   //     to a 9 as a matter of course, and 8,8,9 averaging out to a "no" sent
   //     clean squat sessions into the stall counter instead.
-  if (failedSets === 0 && (exercise.tier || 3) <= 2 && avgRpe !== null && avgRpe <= 8.5 && perf >= 0.5) {
+  if (failedSets === 0 && (exercise.tier || 3) <= 2 && avgRpe !== null && avgRpe <= 8.5 && donePerf >= 0.5) {
     const next = snap(lastWeight + baseInc, eq, step, anchor);
     if (next > lastWeight) {
       return {
@@ -9020,7 +9056,7 @@ function StatsTab({ stats, setStats, phase, theme, setTheme }) {
             </button>
           ))}
         </div>
-        <div className="app-version">Gym Tracker · v10.7 — Upper / Lower</div>
+        <div className="app-version">Gym Tracker · v10.8 — Upper / Lower</div>
       </div>
 
       <PushToggle />
